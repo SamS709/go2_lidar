@@ -25,6 +25,7 @@ from .go2_perception.locomotion import ProprioHistory, build_loc_obs, build_prop
 from .go2_perception.sim_noise import (
     CellDropout, LidarBlackout, LidarMisalignment, height_image, sample_lag, set_buffer_lag
 )
+from .go2_perception.go2_foot_ik import Go2FootIK
 
 from .go2_lidar_env_cfg import Go2LidarFlatEnvCfg, Go2LidarRoughEnvCfg
 
@@ -39,7 +40,7 @@ class Go2LidarEnv(DirectRLEnv):
         super().__init__(cfg, render_mode, **kwargs)
                 
 
-        # Joint position command (deviation from default joint positions)
+        # Feet position command (deviation from default feet positions)
         self._actions = torch.zeros(self.num_envs, gym.spaces.flatdim(self.single_action_space), device=self.device)
         self._previous_actions = torch.zeros(
             self.num_envs, gym.spaces.flatdim(self.single_action_space), device=self.device
@@ -47,11 +48,24 @@ class Go2LidarEnv(DirectRLEnv):
         self._previous_previous_actions = torch.zeros(
             self.num_envs, gym.spaces.flatdim(self.single_action_space), device=self.device
         )
+        self.action_scale = torch.tensor(self.cfg.action_scale, device=self.device)
+        
+        # Joint position command (deviation from default joint positions)
+        self._joint_targets = torch.zeros(
+            self.num_envs, gym.spaces.flatdim(self.single_action_space), device=self.device
+        )
+        self._previous_joint_targets = torch.zeros(
+            self.num_envs, gym.spaces.flatdim(self.single_action_space), device=self.device
+        )
+        
         # Actor proprio history [frame(t-H), ..., frame(t)], H = cfg.proprio_hist_length (same class as nav / robot).
         # The critic keeps a single privileged frame.
         self.proprio_hist = ProprioHistory(
             self.num_envs, loc_frame_dim(self._actions.shape[1]), int(self.cfg.proprio_hist_length), self.device
         )
+        # IK Go2 foot pos
+        self.ik : Go2FootIK = Go2FootIK(device=self.device)
+        self._default_foot = self.ik.default_foot_pos(self._robot.data.default_joint_pos)
 
         # X/Y linear velocity and yaw angular velocity commands
         self.command_manager = CommandManager(self.cfg.commands, self)
@@ -216,20 +230,18 @@ class Go2LidarEnv(DirectRLEnv):
         self._previous_previous_actions = self._previous_actions.clone()
         self._previous_actions = self._actions.clone()
         self._actions = actions.clone()
-        if self.cfg.clamp_actions:
-            self._actions = torch.clamp(self._actions, -self.cfg.desired_clip_actions, self.cfg.desired_clip_actions)
-        
-        if(self.cfg.filter_actions):
-            alpha = 0.8
-            temp = alpha * self._actions + (1 - alpha) * self._previous_actions
-            self._processed_actions = self.cfg.action_scale * temp + self._robot.data.default_joint_pos
-        else:
-            self._processed_actions = self.cfg.action_scale * self._actions + self._robot.data.default_joint_pos
+        a = self._actions
+        if self.cfg.filter_actions:
+            a = self.cfg.filter_alpha * a + (1.0 - self.cfg.filter_alpha) * self._previous_actions
+        self._previous_joint_targets = self._joint_targets.clone()
+        self._joint_targets = self.ik.foot_action_to_joint_targets(a, self._default_foot, self.action_scale)
+
         
 
     def _apply_action(self):
-        self._robot.set_joint_position_target(self._processed_actions)
-        # self._robot.set_joint_position_target(self._robot.data.default_joint_pos)    
+        
+        self._robot.set_joint_position_target(self._joint_targets)
+        # self._robot.set_joint_position_target(self.ik.foot_action_to_joint_targets(torch.zeros_like(self._default_foot, device=self.device), self._default_foot, self.action_scale))
 
     # ------------------------------------------------------------------ height sensor
     def _lidar_rays(self) -> torch.Tensor:
@@ -279,10 +291,14 @@ class Go2LidarEnv(DirectRLEnv):
         critic_grid = torch.stack([height_data, valid_critic], dim=1)
 
         actor_proprio_noisy = build_proprio(
-            self._robot.data.root_ang_vel_b,
-            self._robot.data.projected_gravity_b,
-            self._robot.data.joint_pos - self._robot.data.default_joint_pos,
-            self._robot.data.joint_vel,
+            s = self.cfg.obs_scales,
+            ang_vel=self._robot.data.root_ang_vel_b,
+            gravity=self._robot.data.projected_gravity_b,
+            joint_pos_rel=self._robot.data.joint_pos - self._robot.data.default_joint_pos,
+            joint_vel=self._robot.data.joint_vel,
+            ik=self.ik,
+            default_joint_pos=self._robot.data.default_joint_pos,
+            default_foot_pos=self._default_foot,
             noise_scale=float(randomize),
         )
         actor_proprio_noisy = self._sanitize_tensor(actor_proprio_noisy, "actor_proprio", clamp_abs=50.0)
@@ -295,31 +311,36 @@ class Go2LidarEnv(DirectRLEnv):
 
         # command and last action are not delayed (same as the navigation env)
         actor_frame = build_loc_obs(
-            actor_proprio_delayed,
-            self.command_manager.get_command("base_velocity"),
-            self._actions,
+            s=self.cfg.obs_scales,
+            proprio=actor_proprio_delayed,
+            cmd_vel=self.command_manager.get_command("base_velocity"),
+            last_actions=self._actions,
+            device=self.device
         )
         actor_proprio = self.proprio_hist.push(actor_frame)  # [N, (H+1) * 45]
         # Critic (privileged) proprio observations — include privileged sensors like base linear velocity,
         # contact flags and other privileged terms useful for value estimation.
         
-        critic_proprio = torch.cat(
-            [
-                self._robot.data.root_lin_vel_b,
-                self._robot.data.root_ang_vel_b,
-                self._robot.data.projected_gravity_b,
-                self.command_manager.get_command("base_velocity"),
-                self._robot.data.joint_pos - self._robot.data.default_joint_pos,
-                self._robot.data.joint_vel,
-                self._actions,
-                # clock_data
-            ],
-            dim=-1,
+        critic_proprio = build_proprio(
+            s=self.cfg.obs_scales,
+            ang_vel=self._robot.data.root_ang_vel_b,
+            gravity=self._robot.data.projected_gravity_b,
+            joint_pos_rel=self._robot.data.joint_pos - self._robot.data.default_joint_pos,
+            joint_vel=self._robot.data.joint_vel,
+            ik=self.ik,
+            default_joint_pos=self._robot.data.default_joint_pos,
+            default_foot_pos=self._default_foot,
+            noise_scale=0.0,
         )
         critic_proprio = self._sanitize_tensor(critic_proprio, "critic_proprio", clamp_abs=100.0)
         
-        # Update previous actions and return unified observation dict (flat keys for runner grouping).
-        self._previous_actions = self._actions.clone()
+        critic_proprio = build_loc_obs(
+            s=self.cfg.obs_scales,
+            proprio=critic_proprio,
+            cmd_vel=self.command_manager.get_command("base_velocity"),
+            last_actions=self._actions,
+            device=self.device
+        )
         
         return {
             "actor_proprio": actor_proprio,
@@ -590,6 +611,9 @@ class Go2LidarEnv(DirectRLEnv):
         self._actions[reset_env_ids] = 0.0
         self._previous_actions[reset_env_ids] = 0.0
         self._previous_previous_actions[reset_env_ids] = 0.0
+        
+        self._joint_targets[reset_env_ids] = 0.0
+        self._previous_joint_targets[reset_env_ids] = 0.0
         # Sample new commands
         self.command_manager.reset(reset_env_ids)
         term = self.command_manager.get_term("base_velocity")

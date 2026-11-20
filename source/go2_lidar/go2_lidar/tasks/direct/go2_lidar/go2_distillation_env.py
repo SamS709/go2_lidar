@@ -46,7 +46,7 @@ class Go2TeacherStudentEnv(Go2LidarEnv):
         self._rand_kp = torch.zeros(N, J, device=dev)
         self._rand_kd = torch.zeros(N, J, device=dev)
         self._rand_push = torch.zeros(N, 6, device=dev)
-        self._cmd_scale = torch.tensor([2.0, 2.0, 0.25], device=self.device)
+        self._cmd_scale = torch.tensor(self.cfg.obs_scales.cmd_scale, device=self.device)
 
         # nominal COM = median over envs (the randomization is symmetric around it)
         coms = self._robot.root_physx_view.get_coms()
@@ -164,10 +164,14 @@ class Go2TeacherStudentEnv(Go2LidarEnv):
         grid_teacher = torch.stack([height_data_teacher, valid_teacher], dim=1)
         
         proprio_student = build_proprio(
-            self._robot.data.root_ang_vel_b,
-            self._robot.data.projected_gravity_b,
-            self._robot.data.joint_pos - self._robot.data.default_joint_pos,
-            self._robot.data.joint_vel,
+            s = self.cfg.obs_scales,
+            ang_vel=self._robot.data.root_ang_vel_b,
+            gravity=self._robot.data.projected_gravity_b,
+            joint_pos_rel=self._robot.data.joint_pos - self._robot.data.default_joint_pos,
+            joint_vel=self._robot.data.joint_vel,
+            ik=self.ik,
+            default_joint_pos=self._robot.data.default_joint_pos,
+            default_foot_pos=self._default_foot,
             noise_scale=float(randomize),
         )
         proprio_student = self._sanitize_tensor(proprio_student, "actor_proprio", clamp_abs=50.0)
@@ -180,9 +184,11 @@ class Go2TeacherStudentEnv(Go2LidarEnv):
         
         # command and last action are not delayed (same as the navigation env)
         student_frame = build_loc_obs(
-            proprio_student_delayed,
-            self.command_manager.get_command("base_velocity"),
-            self._actions,
+            s=self.cfg.obs_scales,
+            proprio=proprio_student_delayed,
+            cmd_vel=self.command_manager.get_command("base_velocity"),
+            last_actions=self._actions,
+            device=self.device
         )
         proprio_student = self.proprio_hist.push(student_frame)  # [N, (H+1) * 45]
         # ---- Teacher (privileged) proprio -------------------------------------------------
@@ -263,6 +269,9 @@ class Go2TeacherStudentEnv(Go2LidarEnv):
             # joints
             "joint_pos":      (d.joint_pos - d.default_joint_pos) * s.joint_pos,                         # J
             "joint_vel":      d.joint_vel * s.joint_vel,                                                 # J
+            # # foot (obs from ik)
+            # "foot_pos":      (d.foot_pos - self._default_foot) * s.foot_pos,                         # J
+            # "foot_vel":      d.foot_vel * s.foot_vel,   
             "joint_acc":      (d.joint_acc * s.joint_acc).clamp(-3.0, 3.0),                                                 # J
             "torque":         d.applied_torque * s.torque,                                               # J
             "action":         self._actions * s.action,                                                  # J

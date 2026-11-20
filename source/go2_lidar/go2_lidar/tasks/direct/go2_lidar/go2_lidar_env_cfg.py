@@ -21,6 +21,7 @@ from isaaclab.markers import VisualizationMarkersCfg
 from isaaclab.sim import SimulationCfg
 from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils import configclass
+import torch
 
 #
 # Pre-defined configs
@@ -515,8 +516,11 @@ class ObsScalesCfg:
     gravity: float = 1.0
     joint_pos: float = 1.0
     joint_vel: float = 0.05
+    foot_pos: float = 1.0
+    foot_vel: float = 0.05
     joint_acc: float = 0.0025
     torque: float = 0.05            # ≈ 1 / typical peak torque; for a 23.5 Nm limit use ~0.04
+    cmd_scale: list = [2.0, 2.0, 0.25]
     action: float = 1.0
     height: float = 5.0             # heights/clearances are ~0.1–0.4 m → ~0.5–2
     contact_force: float = 0.01     # feet forces ~0–150 N → 0–1.5
@@ -536,7 +540,7 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     # env
     episode_length_s = 20.0
     decimation = 4
-    action_scale = 0.25
+    action_scale = [0.06, 0.03, 0.08] # foot space: dx, dy, dz
     action_space = 12
     observation_space = 60
     state_space = 0
@@ -597,11 +601,12 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     delay: bool = True
     delay_length = 2
 
-    vis_obs_stats: bool = False # to debug teacher obs
+    vis_obs_stats: bool = True # to debug teacher obs
         
     clamp_actions = False
     desired_clip_actions = 3.0
     filter_actions = False
+    filter_alpha = 0.8 
     
     
     
