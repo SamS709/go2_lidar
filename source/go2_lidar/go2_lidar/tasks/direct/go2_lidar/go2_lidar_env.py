@@ -48,7 +48,7 @@ class Go2LidarEnv(DirectRLEnv):
         self._previous_previous_actions = torch.zeros(
             self.num_envs, gym.spaces.flatdim(self.single_action_space), device=self.device
         )
-        self.action_scale = torch.tensor(self.cfg.action_scale, device=self.device)
+        self._action_scale = torch.tensor(self.cfg.action_scale, device=self.device, dtype=torch.float32)
         
         # Joint position command (deviation from default joint positions)
         self._joint_targets = torch.zeros(
@@ -57,6 +57,9 @@ class Go2LidarEnv(DirectRLEnv):
         self._previous_joint_targets = torch.zeros(
             self.num_envs, gym.spaces.flatdim(self.single_action_space), device=self.device
         )
+        
+        self._foot_target = torch.zeros(self.num_envs, 4, 3, device=self.device)
+        self._ik_violation = torch.zeros(self.num_envs, device=self.device)
         
         # Actor proprio history [frame(t-H), ..., frame(t)], H = cfg.proprio_hist_length (same class as nav / robot).
         # The critic keeps a single privileged frame.
@@ -96,23 +99,25 @@ class Go2LidarEnv(DirectRLEnv):
                 "dof_torques_l2",
                 "dof_acc_l2",
                 "dof_energy_l2",
-                "action_rate_l2",
-                "action_rate_2_l2",
                 "feet_air_time",
                 "feet_long_air",
-                "feet_air_stand",
                 "feet_gait",
-                # "feet_dist",
+                "feet_air_stand",
                 "undesired_contacts",
                 "flat_orientation_l2",
                 "pitch_orientation_l1",
-                "def_pos",
                 "feet_to_hip",
                 "feet_grounded_stop",
                 "feet_vertical_surface",
                 "heading_error",
                 "progress",
-                # "termination",
+                "action_rate_l2",
+                "action_rate_2_l2",
+                "def_foot_pos",
+                "foot_clearance",
+                "feet_slip",
+                "ik_saturation",
+                "foot_swing_tracking",
             ]
         }
         # Get specific body indices
@@ -234,8 +239,9 @@ class Go2LidarEnv(DirectRLEnv):
         if self.cfg.filter_actions:
             a = self.cfg.filter_alpha * a + (1.0 - self.cfg.filter_alpha) * self._previous_actions
         self._previous_joint_targets = self._joint_targets.clone()
-        self._joint_targets = self.ik.foot_action_to_joint_targets(a, self._default_foot, self.action_scale)
-
+        self._foot_target = self.ik.foot_target(a, self._default_foot, self._action_scale)           # [N,4,3]
+        q, self._ik_violation = self.ik.ik(self._foot_target, return_violation=True)                # [N,4,3], [N]
+        self._joint_targets = self.ik.legs_to_joints(q)    
         
 
     def _apply_action(self):
@@ -349,28 +355,31 @@ class Go2LidarEnv(DirectRLEnv):
             "critic_grid": critic_grid,
         }
 
+    
     def _get_rewards(self) -> torch.Tensor:
-        # linear velocity tracking
         if self.cfg.vis:
             self.env_markers.visualize(
                 translations=self._robot.data.root_pos_w[self.vis_envs],
                 orientations=self._robot.data.root_quat_w[self.vis_envs],
             )
         if not self.cfg.test:
-            terrain_mask = (~self.is_on_terrain(["pyramid_stairs_25", "pyramid_stairs_inv_25", "pyramid_stairs_30", "pyramid_stairs_inv_30", "pyramid_stairs_35", "pyramid_stairs_inv_35", "pyramid_stairs_40", "pyramid_stairs_inv_40", ])).float()
-            # terrain_mask = (~self.is_on_terrain(["pyramid_stairs", "pyramid_stairs_inv"])).float()
-        else: 
+            terrain_mask = (~self.is_on_terrain([
+                "pyramid_stairs_25", "pyramid_stairs_inv_25", "pyramid_stairs_30", "pyramid_stairs_inv_30",
+                "pyramid_stairs_35", "pyramid_stairs_inv_35", "pyramid_stairs_40", "pyramid_stairs_inv_40",
+            ])).float()
+        else:
             terrain_mask = True
-        # terrain_mask = (~self.is_on_terrain(["pyramid_stairs", "pyramid_stairs_inv"])).float()
+
         term = self.command_manager.get_term("base_velocity")
         cmd = self.command_manager.get_command("base_velocity")
         cmd_xy = cmd[:, :2]
-        
-        #heading error (prevent robot from turning around in stairs climbing)
+
+        # ---- heading ----------------------------------------------------------------------------------------------
         heading_err = torch.abs(math_utils.wrap_to_pi(term.heading_target - self._robot.data.heading_w))
-        cmd_full = torch.linalg.norm(cmd, dim=1) 
+        cmd_full = torch.linalg.norm(cmd, dim=1)
         heading_rew = torch.exp(-torch.square(heading_err) / 0.25) * term.is_heading_env.float() * (cmd_full > 0.01).float()
-        # utils for the curriculum
+
+        # ---- velocity tracking / progress (unchanged) ------------------------------------------------------------
         ref_yaw = torch.where(term.is_heading_env, term.heading_target, self._robot.data.heading_w)
         c, s = torch.cos(ref_yaw), torch.sin(ref_yaw)
         cmd_w = torch.stack(
@@ -382,172 +391,138 @@ class Go2LidarEnv(DirectRLEnv):
         cmd_w_norm = torch.norm(cmd_w, dim=1)
         dir_w = cmd_w / cmd_w_norm.unsqueeze(1).clamp(min=1e-6)
         proj = (v_w * dir_w).sum(dim=1)
-        # curriculum: forward progress only, no credit for overshooting
         proj_pos = torch.minimum(proj.clamp(min=0.0), cmd_w_norm)
         self._cmd_path += cmd_w_norm * self.step_dt
         self._prog_path += proj_pos * self.step_dt
 
-        # reward in [-1, 1]; moving away from the target direction is penalized
         proj_clipped = torch.maximum(torch.minimum(proj, cmd_w_norm), -cmd_w_norm)
         progress = proj_clipped / cmd_w_norm.clamp(min=1e-6)
         progress = progress * (cmd_w_norm > 0.1).float()
-        
-        # lin vel error
-        lin_vel_error = torch.sum((cmd_w - v_w)**2, dim=1)
+
+        lin_vel_error = torch.sum((cmd_w - v_w) ** 2, dim=1)
         lin_vel_error_mapped = torch.exp(-lin_vel_error / 0.25)
-        
-        # yaw rate tracking
-        yaw_rate_error = torch.square(self.command_manager.get_command("base_velocity")[:, 2] - self._robot.data.root_ang_vel_b[:, 2])
+
+        yaw_rate_error = torch.square(cmd[:, 2] - self._robot.data.root_ang_vel_b[:, 2])
         yaw_rate_error_mapped = torch.exp(-yaw_rate_error / 0.25)
-        
-        # track_height
+
+        # ---- base height / stability (unchanged) -----------------------------------------------------------------
         height_data_scanner = self._height_scanner.data.ray_hits_w[..., 2]
         height_data_scanner = torch.nan_to_num(height_data_scanner, nan=0.0, posinf=1.0, neginf=-1.0)
-        height_data_scanner = torch.clip(height_data_scanner, min=-5, max=5) # Handle inf values
+        height_data_scanner = torch.clip(height_data_scanner, min=-5, max=5)
         mean_height_ray = torch.mean(height_data_scanner, dim=1)
         height_error = torch.square(self.cfg.desired_base_height + mean_height_ray - self._robot.data.root_state_w[:, 2])
         height_error_mapped = torch.exp(-height_error / 0.01) * terrain_mask
-        
-        # z velocity tracking
+
         z_vel_error = torch.square(self._robot.data.root_lin_vel_b[:, 2])
-        
-        # angular velocity x/y
         ang_vel_error = torch.sum(torch.square(self._robot.data.root_ang_vel_b[:, :2]), dim=1)
-        
-        # joint torques
+
+        # ---- joint-level regularisation (still relevant: the PD loop acts in joint space) ------------------------
         joint_torques = torch.sum(torch.square(self._robot.data.applied_torque), dim=1)
-        
-        # joint acceleration
         joint_accel = torch.sum(torch.square(self._robot.data.joint_acc), dim=1)
-        
-        # joint energy
         joint_energy = torch.sum(torch.abs(self._robot.data.applied_torque * self._robot.data.joint_vel), dim=1)
-        
-        # action rate
-        action_rate = torch.sum(torch.square(self._actions - self._previous_actions), dim=1)
-        
-        # action rate, order 2:
-        action_rate_2 = torch.sum(torch.square(self._actions - 2*self._previous_actions + self._previous_previous_actions), dim=1) 
-               
-        # feet air time
+
+        # ---- foot-space quantities --------------------------------------------------------------------------------
+        scale = self._action_scale                                              # [3] (m), tensor on device
+        q_legs = self.ik.joints_to_legs(self._robot.data.joint_pos)             # [N,4,3]
+        foot_hip = self.ik.fk(q_legs)                                           # [N,4,3] measured foot, hip frame
+        foot_rel = foot_hip - self._default_foot                                # [N,4,3] offset from nominal stance
+
+        # action rate in METRES (a * scale), so the weight means the same thing for every axis
+        d1 = (self._actions - self._previous_actions).view(-1, 4, 3) * scale
+        action_rate = torch.sum(torch.square(d1), dim=(1, 2))
+        d2 = (self._actions - 2 * self._previous_actions + self._previous_previous_actions).view(-1, 4, 3) * scale
+        action_rate_2 = torch.sum(torch.square(d2), dim=(1, 2))
+
+        # ---- contacts / feet ---------------------------------------------------------------------------------------
         first_contact = self._contact_sensor.compute_first_contact(self.step_dt)[:, self._feet_ids_sensor]
         last_air_time = self._contact_sensor.data.last_air_time[:, self._feet_ids_sensor]
         air_time = torch.sum(
             (last_air_time.clamp(max=0.4) - 0.2).clamp(min=0.0) * first_contact, dim=1
         ) * (torch.norm(cmd_xy, dim=1) > 0.1)
 
-        # penalty for a foot that stays airborne too long
         current_air = self._contact_sensor.data.current_air_time[:, self._feet_ids_sensor]
         long_air = (current_air - 0.5).clamp(min=0.0).sum(dim=1)
-                
-        # useful for next two rewards:
-        cmd = torch.linalg.norm(self.command_manager.get_command("base_velocity"), dim=1)
-        should_move = cmd > 0.01
+
+        cmd_norm = torch.linalg.norm(cmd, dim=1)
+        should_move = cmd_norm > 0.01
+        moving_xy = torch.norm(cmd_xy, dim=1) > 0.1
 
         foot_contact = torch.norm(self._contact_sensor.data.net_forces_w[:, self._feet_ids_sensor], dim=-1) > 1.0
-        # foot_contact_hist = self._contact_sensor.data.net_forces_w_history[:, :, self._feet_ids_sensor, :].norm(dim=-1).max(dim=1)[0] > 1.0
 
-        # gait trot
-        # self._phase_signal += self.step_dt * self._step_freq
-        # self._phase_signal = self._phase_signal % 1.0
-        # contact_periodic_on = self._phase_signal < self._duty_factor
-        # gait = (torch.sum(contact_periodic_on*foot_contact_hist, dim=1) + \
-                                #    torch.sum(~contact_periodic_on*~foot_contact_hist, dim=1))*should_move/4.0
-
-
-        # gait trot
-        # FEET iDS:  [4, 8, 14, 18]
-        # RL ID:  ([14], ['RL_foot'])
-        # FL ID:  ([4], ['FL_foot'])
-        # RR ID:  ([18], ['RR_foot'])
-        # FR ID:  ([8], ['FR_foot'])
-        # Pair A in air: FL(0) and RR(3) off ground simultaneously
-        pair_A_air = (~foot_contact[:, 0]) & (~foot_contact[:, 3])  # [N]
-        # Pair B in air: FR(1) and RL(2) off ground simultaneously
-        pair_B_air = (~foot_contact[:, 1]) & (~foot_contact[:, 2])  # [N]
-        # reward when either valid diagonal pair is fully airborne
-        trot_pattern = (pair_A_air | pair_B_air).float()             # [N]
-        # --- penalise anti-trot: wrong pairs in air simultaneously ---
-        # e.g. FL+FR both up (bound) or FL+RL both up (pace) — not trot
+        # trot gait (unchanged): FL(0)+RR(3) / FR(1)+RL(2)
+        pair_A_air = (~foot_contact[:, 0]) & (~foot_contact[:, 3])
+        pair_B_air = (~foot_contact[:, 1]) & (~foot_contact[:, 2])
+        trot_pattern = (pair_A_air | pair_B_air).float()
         wrong_pair = (
-            ((~foot_contact[:, 0]) & (~foot_contact[:, 1])) |  # FL+FR = bound front
-            ((~foot_contact[:, 2]) & (~foot_contact[:, 3])) |  # RL+RR = bound rear
-            ((~foot_contact[:, 0]) & (~foot_contact[:, 2])) |  # FL+RL = pace left
-            ((~foot_contact[:, 1]) & (~foot_contact[:, 3]))    # FR+RR = pace right
+            ((~foot_contact[:, 0]) & (~foot_contact[:, 1])) |
+            ((~foot_contact[:, 2]) & (~foot_contact[:, 3])) |
+            ((~foot_contact[:, 0]) & (~foot_contact[:, 2])) |
+            ((~foot_contact[:, 1]) & (~foot_contact[:, 3]))
         ).float()
-        # --- only reward when actually moving ---
-        moving_xy = torch.norm(cmd_xy, dim=1) > 0.1
         gait = (trot_pattern - 0.5 * wrong_pair).clamp(min=0.0) * moving_xy
-        
-        # all feet grounded when stopped
-        all_feet_grounded = (
-            foot_contact[:, 0] &  # FL
-            foot_contact[:, 1] &  # FR
-            foot_contact[:, 2] &  # RL
-            foot_contact[:, 3]    # RR
-        ).float()  # [N]
 
-        # only reward when the robot should NOT be moving
-        feet_ground_stop = all_feet_grounded * (~should_move).float() * terrain_mask  
-        stand = ~(cmd > 0.01)
-        feet_air_stand = (~foot_contact).float().sum(dim=1) * stand.float()    
+        all_feet_grounded = foot_contact.all(dim=1).float()
+        feet_ground_stop = all_feet_grounded * (~should_move).float() * terrain_mask
+        stand = ~should_move
+        feet_air_stand = (~foot_contact).float().sum(dim=1) * stand.float()
 
-        # feet dist
-        # f_dist_squarred = torch.sum(torch.square(self._robot.data.body_pos_w[:,self._feet_ids[0],:2]-self._robot.data.body_pos_w[:,self._feet_ids[1],:2]), dim = 1)
-        # r_dist_squarred = torch.sum(torch.square(self._robot.data.body_pos_w[:,self._feet_ids[2],:2]-self._robot.data.body_pos_w[:,self._feet_ids[3],:2]), dim = 1)
-        # feet_dist_error = torch.min((f_dist_squarred - self.cfg.feet_dist_threshold**2) + (r_dist_squarred - self.cfg.feet_dist_threshold**2), torch.zeros(self.num_envs,device=self.device))
-        
-        # flat 
-        flat_l2 = torch.sum(torch.square(self._robot.data.projected_gravity_b[:, :2]), dim=1) 
+        # ---- NEW: foot clearance (one-sided, in the body frame, weighted by world foot speed) ---------------------
+        # Only penalises a swinging foot that is LOWER than the target: higher is fine, so stairs are not hurt.
+        feet_speed_xy = torch.norm(self._robot.data.body_lin_vel_w[:, self._feet_ids, :2], dim=-1)    # [N,4]
+        clearance_err = (self.cfg.foot_clearance_target - foot_rel[..., 2]).clamp(min=0.0)              # [N,4]
+        foot_clearance = torch.sum(torch.square(clearance_err) * torch.tanh(2.0 * feet_speed_xy), dim=1) * moving_xy
+
+        # ---- NEW: foot slip (stance feet should not move on the ground) -------------------------------------------
+        feet_slip = torch.sum(foot_contact.float() * feet_speed_xy, dim=1)
+
+        # ---- NEW: IK saturation (commanded foot outside the reachable workspace / joint limits) -------------------
+        ik_saturation = self._ik_violation                                                              # [N]
+
+        # ---- NEW: swing-foot target tracking ---------------------------------------------------------------------
+        # Swing only: in stance a tracking error is REQUIRED (PD force = Kp * error holds the body up).
+        track_err = torch.sum(torch.square(self._foot_target - foot_hip), dim=-1)                       # [N,4]
+        foot_tracking = torch.sum(track_err * (~foot_contact).float(), dim=1)
+
+        # ---- orientation / contacts (unchanged) ------------------------------------------------------------------
+        flat_l2 = torch.sum(torch.square(self._robot.data.projected_gravity_b[:, :2]), dim=1)
         flat_terrain_l2 = terrain_mask * flat_l2
-        
-        # pitch l1
+
         pitch_l1 = self._robot.data.projected_gravity_b[:, 0]
-        dead_zone = 0.05
-        pitch_terrain_l1 = (pitch_l1.abs() - dead_zone).clamp(min=0.0) * terrain_mask
-        
-        # undesired contacts
+        pitch_terrain_l1 = (pitch_l1.abs() - 0.05).clamp(min=0.0) * terrain_mask
+
         is_contact = (
             torch.max(torch.norm(self._contact_sensor.data.net_forces_w_history[:, :, self._undesired_contact_body_ids_sensor], dim=-1), dim=1)[0] > 1.0
         )
         contacts = torch.sum(is_contact, dim=1)
-        
-        # flat orientation
-        # flat_orientation = torch.sum(torch.square(self._robot.data.projected_gravity_b[:, :2]), dim=1)
-        
-        # stay around default pos:        
-        joint_deviation = torch.sum(torch.square(self._robot.data.joint_pos - self._robot.data.default_joint_pos), dim=1)
-        def_pos = torch.where(should_move, joint_deviation, self.cfg.stand_still_scale * joint_deviation) * terrain_mask
-        
+
+        # ---- CHANGED: stay near the default pose, now in FOOT space (replaces the joint-space def_pos) -------------
+        # per-axis weights, e.g. (1.0, 2.0, 0.5): lateral stance width matters most, height is handled by track_height
+        axis_w = torch.as_tensor(self.cfg.foot_dev_axis_weights, device=self.device, dtype=foot_rel.dtype)
+        foot_dev = torch.sum(axis_w * torch.square(foot_rel), dim=(1, 2))
+        def_foot_pos = torch.where(should_move, foot_dev, self.cfg.stand_still_scale * foot_dev) * terrain_mask
+
         forces_z = torch.abs(self._contact_sensor.data.net_forces_w[:, self._feet_ids_sensor, 2])
         forces_xy = torch.linalg.norm(self._contact_sensor.data.net_forces_w[:, self._feet_ids_sensor, :2], dim=2)
         feet_vertical_surface_contacts = torch.any(forces_xy > 4 * forces_z, dim=1).float()
         feet_vertical_surface_contacts *= torch.clamp(-self._robot.data.projected_gravity_b[:, 2], 0, 0.7) / 0.7
-        
-        # feet to hip distance --------------------------------------------------------------------------------
-        
+
+        # ---- feet to hip distance (kept: gravity-aligned yaw frame, complements the body-frame foot deviation) -------
         ROT_W2H = math_utils.matrix_from_quat(math_utils.yaw_quat(self._robot.data.root_quat_w))
         feet_to_base_w = self._robot.data.body_pos_w[:, self._feet_ids, :3] - self._robot.data.root_state_w[:, :3].unsqueeze(1)
-        feet_to_base_h = torch.matmul(ROT_W2H.transpose(1,2), feet_to_base_w.transpose(1, 2))
-        
+        feet_to_base_h = torch.matmul(ROT_W2H.transpose(1, 2), feet_to_base_w.transpose(1, 2))
         hip_to_base_w = self._robot.data.body_pos_w[:, self._hip_ids, :3] - self._robot.data.root_state_w[:, :3].unsqueeze(1)
-        hip_to_base_h = torch.matmul(ROT_W2H.transpose(1,2), hip_to_base_w.transpose(1, 2))
-        
+        hip_to_base_h = torch.matmul(ROT_W2H.transpose(1, 2), hip_to_base_w.transpose(1, 2))
+
         desired_hip_offset = self._desired_hip_offset
         feet_to_hip_distance_x = torch.square(feet_to_base_h[:, 0] - hip_to_base_h[:, 0])
         feet_to_hip_distance_y = torch.square(feet_to_base_h[:, 1] + desired_hip_offset.unsqueeze(0) - hip_to_base_h[:, 1])
         feet_to_hip_distance = -torch.mean(torch.sqrt(feet_to_hip_distance_x + feet_to_hip_distance_y), dim=1)
-        # If should_move is False, multiply the distance by 3 (GPU-friendly, vectorized)
-        # `should_move` is a boolean tensor defined earlier (shape: [num_envs])
         feet_to_hip_distance = feet_to_hip_distance * torch.where(
             should_move, torch.ones_like(feet_to_hip_distance), torch.full_like(feet_to_hip_distance, 3.0)
         )
-        
-        # termination penalty
-        # termination = self.reset_terminated.float()
-        
-        
+
         rewards = {
+            # --- unchanged ---
             "track_lin_vel_xy_exp": lin_vel_error_mapped * self.cfg.lin_vel_reward_scale * self.step_dt,
             "track_ang_vel_z_exp": yaw_rate_error_mapped * self.cfg.yaw_rate_reward_scale * self.step_dt,
             "track_height": height_error_mapped * self.cfg.height_reward_scale * self.step_dt,
@@ -556,33 +531,45 @@ class Go2LidarEnv(DirectRLEnv):
             "dof_torques_l2": joint_torques * self.cfg.joint_torque_reward_scale * self.step_dt,
             "dof_acc_l2": joint_accel * self.cfg.joint_accel_reward_scale * self.step_dt,
             "dof_energy_l2": joint_energy * self.cfg.joint_energy_reward_scale * self.step_dt,
-            "action_rate_l2": action_rate * self.cfg.action_rate_reward_scale * self.step_dt,
-            "action_rate_2_l2": action_rate_2 * self.cfg.action_rate_2_reward_scale * self.step_dt,
             "feet_air_time": air_time * self.cfg.feet_air_time_reward_scale * self.step_dt,
             "feet_long_air": long_air * self.cfg.feet_long_air_reward_scale * self.step_dt,
             "feet_gait": gait * self.cfg.gait_reward_scale * self.step_dt,
             "feet_air_stand": feet_air_stand * self.cfg.feet_air_stand_reward_scale * self.step_dt,
-            # "feet_dist": feet_dist_error * self.cfg.feet_dist_reward_scale * self.step_dt,
             "undesired_contacts": contacts * self.cfg.undesired_contact_reward_scale * self.step_dt,
             "flat_orientation_l2": flat_terrain_l2 * self.cfg.flat_orientation_reward_scale * self.step_dt,
             "pitch_orientation_l1": pitch_terrain_l1 * self.cfg.pitch_orientation_reward_scale * self.step_dt,
-            "def_pos" : def_pos * self.cfg.def_pos_reward_scale * self.step_dt,
-            "feet_to_hip" : feet_to_hip_distance * self.cfg.feet_to_hip_reward_scale * self.step_dt,
+            "feet_to_hip": feet_to_hip_distance * self.cfg.feet_to_hip_reward_scale * self.step_dt,
             "feet_grounded_stop": feet_ground_stop * self.cfg.feet_grounded_scale * self.step_dt,
-            "feet_vertical_surface" : feet_vertical_surface_contacts * self.cfg.feet_vertical_surface_contacts_reward_scale * self.step_dt,
+            "feet_vertical_surface": feet_vertical_surface_contacts * self.cfg.feet_vertical_surface_contacts_reward_scale * self.step_dt,
             "heading_error": heading_rew * self.cfg.heading_rew_reward_scale * self.step_dt,
             "progress": progress * self.cfg.progress_reward_scale * self.step_dt,
-            # "termination": termination * self.cfg.termination_reward_scale,
+            # --- changed (now in metres / foot space) ---
+            "action_rate_l2": action_rate * self.cfg.foot_action_rate_reward_scale * self.step_dt,
+            "action_rate_2_l2": action_rate_2 * self.cfg.foot_action_rate_2_reward_scale * self.step_dt,
+            "def_foot_pos": def_foot_pos * self.cfg.def_foot_pos_reward_scale * self.step_dt,
+            # --- new ---
+            "foot_clearance": foot_clearance * self.cfg.foot_clearance_reward_scale * self.step_dt,
+            "feet_slip": feet_slip * self.cfg.feet_slip_reward_scale * self.step_dt,
+            "ik_saturation": ik_saturation * self.cfg.ik_saturation_reward_scale * self.step_dt,
+            "foot_swing_tracking": foot_tracking * self.cfg.foot_tracking_reward_scale * self.step_dt,
         }
-        standing = cmd < 0.01
+
+        standing = cmd_norm < 0.01
         self.extras["log"]["Debug/heading_err_standing"] = heading_err[standing].mean()
         self.extras["log"]["Debug/gait_rew_standing"] = gait[standing].mean()
+        # diagnostics for the new action space
+        self.extras["log"]["Debug/ik_saturated_frac"] = (ik_saturation > 0).float().mean()
+        a_abs = self._actions.view(-1, 4, 3).abs().mean(dim=(0, 1))
+        self.extras["log"]["Debug/mean_abs_action_x"] = a_abs[0]
+        self.extras["log"]["Debug/mean_abs_action_y"] = a_abs[1]
+        self.extras["log"]["Debug/mean_abs_action_z"] = a_abs[2]
+
         reward = torch.sum(torch.stack(list(rewards.values())), dim=0)
         reward = self._sanitize_tensor(reward, "reward", clamp_abs=100.0)
-        # Logging
         for key, value in rewards.items():
             self._episode_sums[key] += value
         return reward
+
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.episode_length_buf >= self.max_episode_length - 1
@@ -614,6 +601,12 @@ class Go2LidarEnv(DirectRLEnv):
         
         self._joint_targets[reset_env_ids] = 0.0
         self._previous_joint_targets[reset_env_ids] = 0.0
+        
+        # --- foot-space action state ---
+        self._foot_target[env_ids] = self._default_foot[env_ids]      # swing-tracking term is 0 on the first step
+        self._ik_violation[env_ids] = 0.0
+
+
         # Sample new commands
         self.command_manager.reset(reset_env_ids)
         term = self.command_manager.get_term("base_velocity")

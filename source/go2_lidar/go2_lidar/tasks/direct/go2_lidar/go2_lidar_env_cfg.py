@@ -628,8 +628,6 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     joint_torque_reward_scale = -2.0e-6
     joint_accel_reward_scale = -2.5e-7
     joint_energy_reward_scale = -1e-4
-    action_rate_reward_scale = -0.01
-    action_rate_2_reward_scale = -0.001
     
     
     feet_air_time_reward_scale = 0.05
@@ -643,18 +641,20 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     pitch_orientation_reward_scale = -3.0
     feet_vertical_surface_contacts_reward_scale = -0.25
     velocity_threshold = 0.03
-    def_pos_reward_scale = -0.05
     stand_still_scale = 50.0
     
     feet_to_hip_reward_scale = 1.0
     desired_hip_offset = 0.095
     
-    # termination_reward_scale = 0.0
-    
-    
-    # feet distance
-    # feet_dist_reward_scale = 0.5
-    # feet_dist_threshold = 0.25
+    foot_action_rate_reward_scale = -3.0      # on (Δa * scale)^2 in m^2  (old -0.01 divided by ~scale^2 ≈ 0.003)
+    foot_action_rate_2_reward_scale = -0.3
+    def_foot_pos_reward_scale = -1.0          # m^2; old -0.05 rad^2 * ~25 (1 rad ≈ 0.2 m at the foot)
+    foot_dev_axis_weights = (1.0, 2.0, 0.5)   # x, y, z
+    foot_clearance_target = 0.05              # m above nominal stance height, in the body frame
+    foot_clearance_reward_scale = -40.0
+    feet_slip_reward_scale = -0.25
+    ik_saturation_reward_scale = -1.0
+    foot_tracking_reward_scale = -10.0
     
 
 @configclass
