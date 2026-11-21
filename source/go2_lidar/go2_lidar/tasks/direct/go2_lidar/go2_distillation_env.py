@@ -196,85 +196,48 @@ class Go2TeacherStudentEnv(Go2LidarEnv):
         d = self._robot.data
         cs = self.scene.sensors["contact_sensor"]
         fid_s = self._feet_ids_sensor   
-        fid_r = self._feet_ids                                # (4,) from cs.find_bodies(".*_foot")
 
         # base height above terrain, from the clean grid (heights are relative to desired_base_height)
         gx, gy = height_data_teacher.shape[-2:]
         cx, cy = gx // 2, gy // 2
         base_height = (height_data_teacher[:, cx-1:cx+2, cy-1:cy+2] + self.cfg.desired_base_height).mean(dim=(1, 2)).unsqueeze(-1)
-
+        if self.cfg.vis:
+            print("base_height:\n", base_height[self.vis_envs])
         # contacts
         feet_forces = cs.data.net_forces_w[:, fid_s, :]                              # (N,4,3)
         feet_force_mag = feet_forces.norm(dim=-1)                                  # (N,4)
         feet_contact = (feet_force_mag > 1.0).float()                              # (N,4)
         air_time = cs.data.current_air_time[:, fid_s].clamp(max=1.0)
-        # feet kinematics in the base frame
-        feet_pos_b = quat_apply_inverse(
-            d.root_quat_w.unsqueeze(1).expand(-1, len(fid_r), -1),
-            d.body_pos_w[:, fid_r] - d.root_pos_w.unsqueeze(1),
-        )                                                                          # (N,4,3)
-        feet_vel_b = quat_apply_inverse(
-            d.root_quat_w.unsqueeze(1).expand(-1, len(fid_r), -1),
-            d.body_lin_vel_w[:, fid_r] - d.root_lin_vel_w.unsqueeze(1),
-        )                                                                          # (N,4,3)
-        # foot clearance above the terrain below the base
-        terrain_z = d.root_pos_w[:, 2:3] - base_height                             # (N,1)
-        feet_height = d.body_pos_w[:, fid_r, 2] - terrain_z                          # (N,4)
-
+        
         # terrain difficulty
         terr = self.scene.terrain
         terrain_level = (terr.terrain_levels.float() / max(terr.max_terrain_level - 1, 1)).unsqueeze(-1)  # (N,1)
 
-        proprio_teacher = torch.cat(
-            [
-                d.root_lin_vel_b * s.lin_vel,
-                d.root_ang_vel_b * s.ang_vel,
-                d.projected_gravity_b * s.gravity,
-                self.command_manager.get_command("base_velocity") * self._cmd_scale,   # tensor [2,2,0.25]
-                (d.joint_pos - d.default_joint_pos) * s.joint_pos,
-                d.joint_vel * s.joint_vel,
-                (d.joint_acc * s.joint_acc).clamp(-3.0, 3.0),
-                d.applied_torque * s.torque,
-                self._actions * s.action,
-                self._previous_actions * s.action,
-                # terrain
-                self.get_terrain_one_hot(),
-                terrain_level,
-                base_height * s.height,
-                # contacts / feet
-                feet_contact,
-                feet_force_mag * s.contact_force,
-                air_time * s.air_time,
-                feet_pos_b.flatten(1) * s.feet_pos,
-                feet_vel_b.flatten(1) * s.feet_vel,
-                feet_height * s.height,
-                # randomization params (see section 2)
-                self._rand_friction * s.friction,          # (N,1)
-                self._rand_restitution * s.restitution,    # (N,1)
-                self._rand_mass * s.mass,                  # (N,1)
-                self._rand_com * s.com,                    # (N,3)
-                self._rand_kp * s.gain,                    # (N,J)  already centered at 0
-                self._rand_kd * s.gain, 
-                # clock_data
-            ],
-            dim=-1,
+        proprio_teacher_dict = build_proprio(
+                    s = self.cfg.obs_scales,
+                    ang_vel=self._robot.data.root_ang_vel_b,
+                    gravity=self._robot.data.projected_gravity_b,
+                    joint_pos_rel=self._robot.data.joint_pos - self._robot.data.default_joint_pos,
+                    joint_vel=self._robot.data.joint_vel,
+                    ik=self.ik,
+                    default_joint_pos=self._robot.data.default_joint_pos,
+                    default_foot_pos=self._default_foot,
+                    noise_scale=0.0,
+                    return_dict=True
+                ) 
+        
+       
+        proprio_teacher_dict.update(
+            {"command": self.command_manager.get_command("base_velocity") * torch.tensor([s.cmd_scale], device=self.device),
+             "action": self._actions * s.action}
         )
-        proprio_teacher = self._sanitize_tensor(proprio_teacher, "teacher_proprio", clamp_abs=100.0)
-        terms = {
+        
+        priviledged_terms = {
             # base state
             "lin_vel":        d.root_lin_vel_b * s.lin_vel,                                              # 3
-            "ang_vel":        d.root_ang_vel_b * s.ang_vel,                                              # 3
-            "gravity":        d.projected_gravity_b * s.gravity,                                         # 3
-            "command":        self.command_manager.get_command("base_velocity") * self._cmd_scale,       # 3
             # joints
-            "joint_pos":      (d.joint_pos - d.default_joint_pos) * s.joint_pos,                         # J
-            "joint_vel":      d.joint_vel * s.joint_vel,                                                 # J
-            # # foot (obs from ik)
-            # "foot_pos":      (d.foot_pos - self._default_foot) * s.foot_pos,                         # J
-            # "foot_vel":      d.foot_vel * s.foot_vel,   
             "joint_acc":      (d.joint_acc * s.joint_acc).clamp(-3.0, 3.0),                                                 # J
             "torque":         d.applied_torque * s.torque,                                               # J
-            "action":         self._actions * s.action,                                                  # J
             "prev_act":       self._previous_actions * s.action,                                         # J
             # terrain
             "terrain_1hot":   self.get_terrain_one_hot(),                                                # T
@@ -284,9 +247,6 @@ class Go2TeacherStudentEnv(Go2LidarEnv):
             "feet_contact":   feet_contact,                                                              # 4
             "feet_force":     feet_force_mag * s.contact_force,                                          # 4
             "air_time":       air_time * s.air_time,                                                     # 4
-            "feet_pos":       feet_pos_b.flatten(1) * s.feet_pos,                                        # 12
-            "feet_vel":       feet_vel_b.flatten(1) * s.feet_vel,                                        # 12
-            "feet_height":    feet_height * s.height,                                                    # 4
             # randomization params
             "rand_friction":  self._rand_friction * s.friction,                                          # 1
             "rand_restit":    self._rand_restitution * s.restitution,                                    # 1
@@ -295,30 +255,37 @@ class Go2TeacherStudentEnv(Go2LidarEnv):
             "rand_kp":        self._rand_kp * s.gain,                                                    # J
             "rand_kd":        self._rand_kd * s.gain,                                                    # J
         }
-        proprio_teacher = torch.cat(list(terms.values()), dim=-1)
+        proprio_teacher_dict.update(priviledged_terms)
+        if self.cfg.vis_obs_stats:
+            self.log_obs(proprio_teacher_dict)
+        proprio_teacher = torch.cat(list(proprio_teacher_dict.values()), dim=-1)
+        del proprio_teacher_dict
         proprio_teacher = self._sanitize_tensor(proprio_teacher, "teacher_proprio", clamp_abs=100.0)
 
-        # ---- one-time layout print + periodic per-term stats ----------------------------
-        if not hasattr(self, "_teacher_obs_logged"):
-            self._teacher_obs_logged = True
-            i = 0
-            print("[teacher_proprio layout]")
-            for k, v in terms.items():
-                print(f"  {k:14s} [{i:3d}:{i + v.shape[-1]:3d}]  dim={v.shape[-1]}")
-                i += v.shape[-1]
-            print(f"  total dim = {i}")
-        if self.cfg.vis_obs_stats and self.common_step_counter % 500 == 0:
-            print(f"[teacher obs stats @ step {self.common_step_counter}]")
-            for k, v in terms.items():
-                flag = "  <-- DEAD" if v.std() < 1e-6 else ("  <-- LARGE" if v.abs().max() > 5 else "")
-                print(f"  {k:14s} mean={v.mean():+.3f} std={v.std():.3f} "
-                      f"min={v.min():+.2f} max={v.max():+.2f}{flag}")
+        
         return {
             "student_proprio": proprio_student,
             "student_grid": grid_student,
             "teacher_proprio": proprio_teacher,
             "teacher_grid": grid_teacher,
         }
+        
+    def log_obs(self, obs_dict):
+        # ---- one-time layout print + periodic per-term stats ----------------------------
+        if not hasattr(self, "_teacher_obs_logged"):
+            self._teacher_obs_logged = True
+            i = 0
+            print("[teacher_proprio layout]")
+            for k, v in obs_dict.items():
+                print(f"  {k:14s} [{i:3d}:{i + v.shape[-1]:3d}]  dim={v.shape[-1]}")
+                i += v.shape[-1]
+            print(f"  total dim = {i}")
+        if self.common_step_counter % 500 == 0:
+            print(f"[teacher obs stats @ step {self.common_step_counter}]")
+            for k, v in obs_dict.items():
+                flag = "  <-- DEAD" if v.std() < 1e-6 else ("  <-- LARGE" if v.abs().max() > 5 else "")
+                print(f"  {k:14s} mean={v.mean():+.3f} std={v.std():.3f} "
+                      f"min={v.min():+.2f} max={v.max():+.2f}{flag}")
 
     def _reset_idx(self, env_ids):
         super()._reset_idx(env_ids)          # this applies the "reset" events (joint gains, etc.)

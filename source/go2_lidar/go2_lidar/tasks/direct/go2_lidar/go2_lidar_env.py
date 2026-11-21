@@ -285,8 +285,8 @@ class Go2LidarEnv(DirectRLEnv):
         valid_actor = valid_actor.float()
         if self.cfg.vis:
             torch.set_printoptions(precision=2, linewidth=1000, sci_mode=False)
-            print(height_data[self.vis_envs] + self.cfg.desired_base_height)
-            print(height_data[self.vis_envs].mean())
+            print("height_data:\n", height_data[self.vis_envs] + self.cfg.desired_base_height)
+            print("mean(height_data):\n", height_data[self.vis_envs].mean())
         actor_grid = torch.stack([height_data_actor, valid_actor], dim=1)     # (N, 2, x_cells, y_cells)
         critic_grid = torch.stack([height_data, valid_critic], dim=1)
 

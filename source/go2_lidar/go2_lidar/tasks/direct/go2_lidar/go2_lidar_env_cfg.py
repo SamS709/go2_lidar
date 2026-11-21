@@ -516,11 +516,11 @@ class ObsScalesCfg:
     gravity: float = 1.0
     joint_pos: float = 1.0
     joint_vel: float = 0.05
-    foot_pos: float = 1.0
-    foot_vel: float = 0.05
+    foot_pos: float = 5.0
+    foot_vel: float = 0.1
     joint_acc: float = 0.0025
     torque: float = 0.05            # ≈ 1 / typical peak torque; for a 23.5 Nm limit use ~0.04
-    cmd_scale: list = [2.0, 2.0, 0.25]
+    cmd_scale: list = [2.0, 2.0, 0.5]
     action: float = 1.0
     height: float = 5.0             # heights/clearances are ~0.1–0.4 m → ~0.5–2
     contact_force: float = 0.01     # feet forces ~0–150 N → 0–1.5
@@ -601,7 +601,7 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     delay: bool = True
     delay_length = 2
 
-    vis_obs_stats: bool = True # to debug teacher obs
+    vis_obs_stats: bool = False # to debug teacher obs
         
     clamp_actions = False
     desired_clip_actions = 3.0

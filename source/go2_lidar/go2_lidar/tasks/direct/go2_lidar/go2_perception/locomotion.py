@@ -12,7 +12,7 @@ PROPRIO_NOISE = (0.1, 0.05, 0.01, 0.1)
 
 
 def build_proprio(s, ang_vel, gravity, joint_pos_rel, joint_vel, ik: Go2FootIK, default_joint_pos: torch.Tensor, default_foot_pos: torch.Tensor,
-                  noise_scale: float = 0.0) -> torch.Tensor:
+                  noise_scale: float = 0.0, return_dict=False) -> torch.Tensor | dict:
     """Policy proprio [N,54] = ang_vel(3), gravity(3), joint_pos_rel(12), joint_vel(12), foot_pos_rel(12), foot_vel(12).
     Foot terms are computed from the (noisy) joint terms, exactly as on the robot. ``noise_scale`` = 0 on the robot."""
     base = []
@@ -26,6 +26,15 @@ def build_proprio(s, ang_vel, gravity, joint_pos_rel, joint_vel, ik: Go2FootIK, 
     qd = ik.joints_to_legs(joint_vel)                                  # [N,4,3]
     foot_pos_rel = (ik.fk(q) - default_foot_pos).reshape(q.shape[0], 12)
     foot_vel = ik.foot_vel(q, qd).reshape(q.shape[0], 12)
+    if return_dict:
+        return {
+            "ang_vel": ang_vel * s.ang_vel,
+            "gravity": gravity * s.gravity,
+            "joint_pos_rel": joint_pos_rel * s.joint_pos,
+            "joint_vel": joint_vel * s.joint_vel,
+            "foot_pos_rel": foot_pos_rel * s.foot_pos,
+            "foot_vel": foot_vel * s.foot_vel,
+        }
     return torch.cat([ang_vel * s.ang_vel, gravity * s.gravity, joint_pos_rel * s.joint_pos, joint_vel * s.joint_vel, foot_pos_rel * s.foot_pos, foot_vel * s.foot_vel], dim=-1)
 
 
@@ -125,7 +134,8 @@ class LocomotionController:
             joint_vel=joint_vel,
             ik=self.ik,
             default_joint_pos=default_joint_pos,
-            default_foot_pos=default_foot_pos
+            default_foot_pos=default_foot_pos,
+            noise_scale=noise_scale
         )
     def build_obs(self, ang_vel, gravity, joint_pos_rel, joint_vel, default_joint_pos: torch.Tensor, default_foot_pos: torch.Tensor,
                   noise_scale: float, cmd_vel: torch.Tensor) -> torch.Tensor:
