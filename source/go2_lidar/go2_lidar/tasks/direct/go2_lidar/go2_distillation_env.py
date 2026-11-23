@@ -227,10 +227,15 @@ class Go2TeacherStudentEnv(Go2LidarEnv):
                 ) 
         
        
-        proprio_teacher_dict.update(
-            {"command": self.command_manager.get_command("base_velocity") * torch.tensor([s.cmd_scale], device=self.device),
-             "action": self._actions * s.action}
+        proprio_teacher_dict = build_loc_obs(
+            s=self.cfg.obs_scales,
+            proprio=proprio_teacher_dict,
+            cmd_vel=self.command_manager.get_command("base_velocity"),
+            last_actions=self._actions,
+            return_dict=True,
+            device=self.device
         )
+        
         
         priviledged_terms = {
             # base state

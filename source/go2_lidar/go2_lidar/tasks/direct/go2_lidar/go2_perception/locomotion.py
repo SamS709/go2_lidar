@@ -43,8 +43,18 @@ def loc_frame_dim(num_joints: int) -> int:
     return 9 + 5 * num_joints
 
 
-def build_loc_obs(s, proprio: torch.Tensor, cmd_vel: torch.Tensor, last_actions: torch.Tensor, device: str) -> torch.Tensor:
+def build_loc_obs(s, proprio: torch.Tensor | dict[str, torch.Tensor], cmd_vel: torch.Tensor, last_actions: torch.Tensor, return_dict: bool = False, device: str="cuda") -> torch.Tensor | dict[str, torch.Tensor]:
     """One actor FRAME: [proprio(30), cmd(3), last action(12)] = 45 values for 12 joints."""
+    if return_dict:
+        assert type(proprio) is dict, "Proprio must be a dict"
+        proprio.update(
+                {
+                    "command": cmd_vel * torch.tensor([s.cmd_scale], device=device),
+                    "action": last_actions * s.action,
+                }
+            )
+        return proprio
+    assert type(proprio) is torch.Tensor, "Proprio must be a tensor"
     return torch.cat([proprio, cmd_vel * torch.tensor([s.cmd_scale], device=device), last_actions * s.action], dim=-1)
 
 
@@ -93,14 +103,14 @@ class LocomotionController:
                  proprio_hist_length: int = 0):
         self.device = device
         self.num_envs = num_envs
-        self.action_scale = float(action_scale)
+        self.action_scale = torch.tensor([action_scale], device=device)
         self.obs_scale_cfg = obs_scale_cfg
         # Optional, must match the training env (cfg.clamp_actions / desired_clip_actions, cfg.filter_actions).
         # The raw (clipped) action is what the policy gets back as 'last action'; only the joint target is filtered.
         self.clip_actions = None if clip_actions is None else float(clip_actions)
         self.filter_alpha = None if filter_alpha is None else float(filter_alpha)
         self.ik : Go2FootIK = Go2FootIK(device=device)
-        self._default_joint_pos = default_joint_pos
+        self._default_joint_pos = default_joint_pos.to(device=device, dtype=torch.float32)
         self._default_foot = self.ik.default_foot_pos(default_joint_pos)
         path = os.path.expanduser(policy_path)
         if not os.path.isabs(path):
@@ -109,23 +119,60 @@ class LocomotionController:
             raise FileNotFoundError(f"Could not find locomotion policy at '{path}' (expected a TorchScript file).")
         self.policy = torch.jit.load(path, map_location=device)
         self.policy.eval()
-        with torch.no_grad():
-            self.policy.hidden_state = torch.zeros(
-                1, num_envs, hidden_dim, dtype=self.policy.hidden_state.dtype, device=self.policy.hidden_state.device
+
+        self.hidden_state: torch.Tensor | None = None
+        try:
+            policy_hidden_state = getattr(self.policy, "hidden_state")
+        except AttributeError:
+            policy_hidden_state = None
+        if isinstance(policy_hidden_state, torch.Tensor):
+            if policy_hidden_state.ndim != 3:
+                raise RuntimeError(
+                    f"Locomotion policy hidden_state must have 3 dimensions, "
+                    f"got shape {tuple(policy_hidden_state.shape)}."
+                )
+            if policy_hidden_state.shape[1] not in (1, num_envs):
+                raise RuntimeError(
+                    f"Locomotion policy hidden_state batch dimension must be 1 or {num_envs}, "
+                    f"got {policy_hidden_state.shape[1]}."
+                )
+            self.hidden_state = torch.zeros(
+                policy_hidden_state.shape,
+                dtype=policy_hidden_state.dtype,
+                device=device,
             )
+            try:
+                self.policy.hidden_state = self.hidden_state
+            except (AttributeError, RuntimeError) as exc:
+                raise RuntimeError(
+                    "Locomotion policy exposes hidden_state but it cannot be initialized."
+                ) from exc
 
         self.actions = torch.zeros(num_envs, num_joints, device=device)
         self.prev_actions = torch.zeros_like(self.actions)
         self.history = ProprioHistory(num_envs, loc_frame_dim(num_joints), proprio_hist_length, device)
 
     def reset(self, env_ids: torch.Tensor) -> None:
-        with torch.no_grad():
-            self.policy.hidden_state[:, env_ids, :] = 0.0
+        env_ids = env_ids.to(device=self.device, dtype=torch.long).flatten()
+        if env_ids.numel() == 0:
+            raise ValueError("Locomotion reset requires at least one environment ID.")
+        if torch.any(env_ids < 0) or torch.any(env_ids >= self.num_envs):
+            raise ValueError(
+                f"Locomotion environment IDs must be in [0, {self.num_envs}), "
+                f"got {env_ids.tolist()}."
+            )
+        if self.hidden_state is not None:
+            hidden_env_ids = env_ids.to(device=self.hidden_state.device)
+            with torch.no_grad():
+                if self.hidden_state.shape[1] == 1:
+                    if hidden_env_ids.numel() == 1 and hidden_env_ids.item() == 0:
+                        self.hidden_state.zero_()
+                else:
+                    self.hidden_state[:, hidden_env_ids, :].zero_()
         self.actions[env_ids] = 0.0
         self.prev_actions[env_ids] = 0.0
         self.history.reset(env_ids)
-    def build_proprio(self, ang_vel, gravity, joint_pos_rel, joint_vel, default_joint_pos: torch.Tensor, default_foot_pos: torch.Tensor,
-                  noise_scale: float = 0.0) -> torch.Tensor:
+    def build_proprio(self, ang_vel, gravity, joint_pos_rel, joint_vel, noise_scale: float = 0.0, return_dict: bool=False) -> torch.Tensor | dict:
         return build_proprio(
             s=self.obs_scale_cfg, 
             ang_vel = ang_vel,
@@ -133,22 +180,29 @@ class LocomotionController:
             joint_pos_rel=joint_pos_rel,
             joint_vel=joint_vel,
             ik=self.ik,
-            default_joint_pos=default_joint_pos,
-            default_foot_pos=default_foot_pos,
-            noise_scale=noise_scale
+            default_joint_pos=self._default_joint_pos,
+            default_foot_pos=self._default_foot,
+            noise_scale=noise_scale,
+            return_dict=return_dict
         )
-    def build_obs(self, ang_vel, gravity, joint_pos_rel, joint_vel, default_joint_pos: torch.Tensor, default_foot_pos: torch.Tensor,
-                  noise_scale: float, cmd_vel: torch.Tensor) -> torch.Tensor:
+    
+    def build_obs(self, ang_vel, gravity, joint_pos_rel, joint_vel, noise_scale: float, cmd_vel: torch.Tensor, return_dict: bool = False) -> torch.Tensor | dict:
         """Current frame [N,45]. Uses the PREVIOUS action (call before ``act``)."""
         proprio = self.build_proprio(
                                 ang_vel = ang_vel,
                                 gravity=gravity,
                                 joint_pos_rel=joint_pos_rel,
                                 joint_vel=joint_vel,
-                                default_joint_pos=default_joint_pos,
-                                default_foot_pos=default_foot_pos,
-                                noise_scale=noise_scale)
-        return build_loc_obs(proprio, cmd_vel, self.actions, self.obs_scale_cfg, device=self.device)
+                                noise_scale=noise_scale,
+                                return_dict=return_dict)
+        return build_loc_obs(
+            s=self.obs_scale_cfg,
+            proprio=proprio,
+            cmd_vel=cmd_vel,
+            last_actions=self.actions,
+            return_dict=return_dict,
+            device=self.device,
+        )
 
     def act(self, frame: torch.Tensor, height_grid: torch.Tensor) -> torch.Tensor:
         self.prev_actions.copy_(self.actions)
@@ -167,4 +221,6 @@ class LocomotionController:
         a = self.actions
         if self.filter_alpha is not None:
             a = self.filter_alpha * a + (1.0 - self.filter_alpha) * self.prev_actions
-        return self.ik.foot_action_to_joint_targets(a, self._default_foot, self.action_scale)
+        joint_targets = self.ik.foot_action_to_joint_targets(a, self._default_foot, self.action_scale)
+        assert type(joint_targets) is torch.Tensor
+        return joint_targets
