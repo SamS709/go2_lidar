@@ -85,8 +85,6 @@ class Go2LidarEnv(DirectRLEnv):
                 "action_rate_l2",
                 "action_rate_2_l2",
                 "feet_air_time",
-                "feet_long_air",
-                "feet_air_stand",
                 "feet_gait",
                 # "feet_dist",
                 "undesired_contacts",
@@ -468,8 +466,6 @@ class Go2LidarEnv(DirectRLEnv):
 
         # only reward when the robot should NOT be moving
         feet_ground_stop = all_feet_grounded * (~should_move).float() * terrain_mask  
-        stand = ~(cmd > 0.01)
-        feet_air_stand = (~foot_contact).float().sum(dim=1) * stand.float()    
 
         # feet dist
         # f_dist_squarred = torch.sum(torch.square(self._robot.data.body_pos_w[:,self._feet_ids[0],:2]-self._robot.data.body_pos_w[:,self._feet_ids[1],:2]), dim = 1)
@@ -538,9 +534,8 @@ class Go2LidarEnv(DirectRLEnv):
             "action_rate_l2": action_rate * self.cfg.action_rate_reward_scale * self.step_dt,
             "action_rate_2_l2": action_rate_2 * self.cfg.action_rate_2_reward_scale * self.step_dt,
             "feet_air_time": air_time * self.cfg.feet_air_time_reward_scale * self.step_dt,
-            "feet_long_air": long_air * self.cfg.feet_long_air_reward_scale * self.step_dt,
+            # "feet_long_air": long_air * self.cfg.feet_long_air_reward_scale * self.step_dt,
             "feet_gait": gait * self.cfg.gait_reward_scale * self.step_dt,
-            "feet_air_stand": feet_air_stand * self.cfg.feet_air_stand_reward_scale * self.step_dt,
             # "feet_dist": feet_dist_error * self.cfg.feet_dist_reward_scale * self.step_dt,
             "undesired_contacts": contacts * self.cfg.undesired_contact_reward_scale * self.step_dt,
             "flat_orientation_l2": flat_terrain_l2 * self.cfg.flat_orientation_reward_scale * self.step_dt,
