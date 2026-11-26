@@ -378,11 +378,16 @@ class Go2LidarEnv(DirectRLEnv):
         yaw_rate_error_mapped = torch.exp(-yaw_rate_error / 0.25)
         
         # track_height
-        height_data_scanner = self._height_scanner.data.ray_hits_w[..., 2]
-        height_data_scanner = torch.nan_to_num(height_data_scanner, nan=0.0, posinf=1.0, neginf=-1.0)
-        height_data_scanner = torch.clip(height_data_scanner, min=-5, max=5) # Handle inf values
-        mean_height_ray = torch.mean(height_data_scanner, dim=1)
-        height_error = torch.square(self.cfg.desired_base_height + mean_height_ray - self._robot.data.root_state_w[:, 2])
+        rays_clean = self._lidar_rays()
+        height_data_teacher, _ = height_image(
+            self.height_grid, rays_clean, self.dropout, noise=0.0, apply_dropout=False
+        )
+        gx, gy = height_data_teacher.shape[-2:]
+        cx, cy = gx // 2, gy // 2
+        base_height = (
+            height_data_teacher[:, cx-1:cx+2, cy-1:cy+2] + self.cfg.desired_base_height
+        ).mean(dim=(1, 2))   # [300]
+        height_error = torch.square(base_height - self._robot.data.root_state_w[:, 2])  # [300]
         height_error_mapped = torch.exp(-height_error / 0.01) * terrain_mask
         
         # z velocity tracking
@@ -413,9 +418,6 @@ class Go2LidarEnv(DirectRLEnv):
             (last_air_time.clamp(max=0.4) - 0.2).clamp(min=0.0) * first_contact, dim=1
         ) * (torch.norm(cmd_xy, dim=1) > 0.1)
 
-        # penalty for a foot that stays airborne too long
-        current_air = self._contact_sensor.data.current_air_time[:, self._feet_ids_sensor]
-        long_air = (current_air - 0.5).clamp(min=0.0).sum(dim=1)
                 
         # useful for next two rewards:
         cmd = torch.linalg.norm(self.command_manager.get_command("base_velocity"), dim=1)
