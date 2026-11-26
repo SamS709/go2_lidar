@@ -100,9 +100,7 @@ class Go2LidarEnv(DirectRLEnv):
                 "dof_acc_l2",
                 "dof_energy_l2",
                 "feet_air_time",
-                "feet_long_air",
                 "feet_gait",
-                "feet_air_stand",
                 "undesired_contacts",
                 "flat_orientation_l2",
                 "pitch_orientation_l1",
@@ -117,7 +115,7 @@ class Go2LidarEnv(DirectRLEnv):
                 "foot_clearance",
                 "feet_slip",
                 "ik_saturation",
-                "foot_swing_tracking",
+                # "foot_swing_tracking",
             ]
         }
         # Get specific body indices
@@ -406,13 +404,18 @@ class Go2LidarEnv(DirectRLEnv):
         yaw_rate_error_mapped = torch.exp(-yaw_rate_error / 0.25)
 
         # ---- base height / stability (unchanged) -----------------------------------------------------------------
-        height_data_scanner = self._height_scanner.data.ray_hits_w[..., 2]
-        height_data_scanner = torch.nan_to_num(height_data_scanner, nan=0.0, posinf=1.0, neginf=-1.0)
-        height_data_scanner = torch.clip(height_data_scanner, min=-5, max=5)
-        mean_height_ray = torch.mean(height_data_scanner, dim=1)
-        height_error = torch.square(self.cfg.desired_base_height + mean_height_ray - self._robot.data.root_state_w[:, 2])
-        height_error_mapped = torch.exp(-height_error / 0.01) * terrain_mask
+        rays_clean = self._lidar_rays()
+        height_data_teacher, _ = height_image(
+            self.height_grid, rays_clean, self.dropout, noise=0.0, apply_dropout=False
+        )
+        gx, gy = height_data_teacher.shape[-2:]
+        cx, cy = gx // 2, gy // 2
+        base_height = (
+            height_data_teacher[:, cx-1:cx+2, cy-1:cy+2] + self.cfg.desired_base_height
+        ).mean(dim=(1, 2))   # [300]
 
+        height_error = torch.square(base_height - self._robot.data.root_state_w[:, 2])  # [300]
+        height_error_mapped = torch.exp(-height_error / 0.01) * terrain_mask
         z_vel_error = torch.square(self._robot.data.root_lin_vel_b[:, 2])
         ang_vel_error = torch.sum(torch.square(self._robot.data.root_ang_vel_b[:, :2]), dim=1)
 
@@ -440,8 +443,6 @@ class Go2LidarEnv(DirectRLEnv):
             (last_air_time.clamp(max=0.4) - 0.2).clamp(min=0.0) * first_contact, dim=1
         ) * (torch.norm(cmd_xy, dim=1) > 0.1)
 
-        current_air = self._contact_sensor.data.current_air_time[:, self._feet_ids_sensor]
-        long_air = (current_air - 0.5).clamp(min=0.0).sum(dim=1)
 
         cmd_norm = torch.linalg.norm(cmd, dim=1)
         should_move = cmd_norm > 0.01
@@ -463,8 +464,6 @@ class Go2LidarEnv(DirectRLEnv):
 
         all_feet_grounded = foot_contact.all(dim=1).float()
         feet_ground_stop = all_feet_grounded * (~should_move).float() * terrain_mask
-        stand = ~should_move
-        feet_air_stand = (~foot_contact).float().sum(dim=1) * stand.float()
 
         # ---- NEW: foot clearance (one-sided, in the body frame, weighted by world foot speed) ---------------------
         # Only penalises a swinging foot that is LOWER than the target: higher is fine, so stairs are not hurt.
@@ -478,10 +477,10 @@ class Go2LidarEnv(DirectRLEnv):
         # ---- NEW: IK saturation (commanded foot outside the reachable workspace / joint limits) -------------------
         ik_saturation = self._ik_violation                                                              # [N]
 
-        # ---- NEW: swing-foot target tracking ---------------------------------------------------------------------
-        # Swing only: in stance a tracking error is REQUIRED (PD force = Kp * error holds the body up).
-        track_err = torch.sum(torch.square(self._foot_target - foot_hip), dim=-1)                       # [N,4]
-        foot_tracking = torch.sum(track_err * (~foot_contact).float(), dim=1)
+        # # ---- NEW: swing-foot target tracking ---------------------------------------------------------------------
+        # # Swing only: in stance a tracking error is REQUIRED (PD force = Kp * error holds the body up).
+        # track_err = torch.sum(torch.square(self._foot_target - foot_hip), dim=-1)                       # [N,4]
+        # foot_tracking = torch.sum(track_err * (~foot_contact).float(), dim=1)
 
         # ---- orientation / contacts (unchanged) ------------------------------------------------------------------
         flat_l2 = torch.sum(torch.square(self._robot.data.projected_gravity_b[:, :2]), dim=1)
@@ -532,9 +531,7 @@ class Go2LidarEnv(DirectRLEnv):
             "dof_acc_l2": joint_accel * self.cfg.joint_accel_reward_scale * self.step_dt,
             "dof_energy_l2": joint_energy * self.cfg.joint_energy_reward_scale * self.step_dt,
             "feet_air_time": air_time * self.cfg.feet_air_time_reward_scale * self.step_dt,
-            "feet_long_air": long_air * self.cfg.feet_long_air_reward_scale * self.step_dt,
             "feet_gait": gait * self.cfg.gait_reward_scale * self.step_dt,
-            "feet_air_stand": feet_air_stand * self.cfg.feet_air_stand_reward_scale * self.step_dt,
             "undesired_contacts": contacts * self.cfg.undesired_contact_reward_scale * self.step_dt,
             "flat_orientation_l2": flat_terrain_l2 * self.cfg.flat_orientation_reward_scale * self.step_dt,
             "pitch_orientation_l1": pitch_terrain_l1 * self.cfg.pitch_orientation_reward_scale * self.step_dt,
@@ -551,7 +548,7 @@ class Go2LidarEnv(DirectRLEnv):
             "foot_clearance": foot_clearance * self.cfg.foot_clearance_reward_scale * self.step_dt,
             "feet_slip": feet_slip * self.cfg.feet_slip_reward_scale * self.step_dt,
             "ik_saturation": ik_saturation * self.cfg.ik_saturation_reward_scale * self.step_dt,
-            "foot_swing_tracking": foot_tracking * self.cfg.foot_tracking_reward_scale * self.step_dt,
+            # "foot_swing_tracking": foot_tracking * self.cfg.foot_tracking_reward_scale * self.step_dt,
         }
 
         standing = cmd_norm < 0.01
