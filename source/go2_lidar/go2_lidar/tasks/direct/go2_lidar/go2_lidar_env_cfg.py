@@ -540,7 +540,6 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     # env
     episode_length_s = 20.0
     decimation = 4
-    action_scale = [0.06, 0.03, 0.08] # foot space: dx, dy, dz
     action_space = 12
     observation_space = 60
     state_space = 0
@@ -611,12 +610,17 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     
     
     
-    desired_base_height = 0.25
+    desired_base_height = 0.28
     
     # desired_step_freq = 1.4
     # desired_duty_factor = 0.65
     # desired_phase_offset = [0.0, 0.5, 0.5, 0.0] #FL, FR, RL, RR
 
+    foot_action_space = True
+    if foot_action_space:
+        action_scale = [0.06, 0.03, 0.08]
+    else:
+        action_scale = 0.25
 
 
     
@@ -663,10 +667,14 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     swing_height_reward_scale = -50.0
     long_air_reward_scale = -5.0
     tripod_reward_scale = -1.0
+
     stance_slip_reward_scale = -0.25     # same value you tuned for feet_slip
     foot_action_rate_reward_scale = -3.0      # on (Δa * scale)^2 in m^2  (old -0.01 divided by ~scale^2 ≈ 0.003)
     foot_action_rate_2_reward_scale = -0.3
+    joint_action_rate_reward_scale = -0.01     # on (Δa * scale)^2 in m^2  (old -0.01 divided by ~scale^2 ≈ 0.003)
+    joint_action_rate_2_reward_scale = -0.001
     def_foot_pos_reward_scale = -2.0          # m^2; old -0.05 rad^2 * ~25 (1 rad ≈ 0.2 m at the foot)
+    def_pos_reward_scale = -0.05 # joint action space
     foot_clearance_target = 0.08         # was 0.05; the clock-gated swing bump needs a visible lift
     foot_dev_axis_weights = (1.0, 2.0, 1.0)   # z raised from 0.5, the only term fighting a raised leg    foot_clearance_target = 0.05              # m above nominal stance height, in the body frame
     ik_saturation_reward_scale = -1.0

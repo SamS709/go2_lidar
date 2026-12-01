@@ -17,7 +17,7 @@ import math
 from .go2_lidar_env import Go2LidarEnv
 from .go2_lidar_env_cfg import Go2LidarRoughEnvCfg
 from .go2_perception.sim_noise import height_image
-from .go2_perception.locomotion import build_loc_obs, build_proprio
+from .go2_perception.locomotion import build_loc_obs, build_proprio_foot, build_proprio_joint
 from isaaclab.utils.math import quat_apply_inverse   # older Isaac Lab versions: quat_rotate_inverse
 
 class Go2TeacherStudentEnv(Go2LidarEnv):
@@ -163,17 +163,27 @@ class Go2TeacherStudentEnv(Go2LidarEnv):
         grid_student = torch.stack([height_data_student, valid_student], dim=1)     # (N, 2, x_cells, y_cells)
         grid_teacher = torch.stack([height_data_teacher, valid_teacher], dim=1)
         
-        proprio_student = build_proprio(
-            s = self.cfg.obs_scales,
-            ang_vel=self._robot.data.root_ang_vel_b,
-            gravity=self._robot.data.projected_gravity_b,
-            joint_pos_rel=self._robot.data.joint_pos - self._robot.data.default_joint_pos,
-            joint_vel=self._robot.data.joint_vel,
-            ik=self.ik,
-            default_joint_pos=self._robot.data.default_joint_pos,
-            default_foot_pos=self._default_foot,
-            noise_scale=float(randomize),
-        )
+        if self.cfg.foot_action_space:
+            proprio_student = build_proprio_foot(
+                s = self.cfg.obs_scales,
+                ang_vel=self._robot.data.root_ang_vel_b,
+                gravity=self._robot.data.projected_gravity_b,
+                joint_pos_rel=self._robot.data.joint_pos - self._robot.data.default_joint_pos,
+                joint_vel=self._robot.data.joint_vel,
+                ik=self.ik,
+                default_joint_pos=self._robot.data.default_joint_pos,
+                default_foot_pos=self._default_foot,
+                noise_scale=float(randomize),
+            )
+        else:
+            proprio_student = build_proprio_joint(
+                s = self.cfg.obs_scales,
+                ang_vel=self._robot.data.root_ang_vel_b,
+                gravity=self._robot.data.projected_gravity_b,
+                joint_pos_rel=self._robot.data.joint_pos - self._robot.data.default_joint_pos,
+                joint_vel=self._robot.data.joint_vel,
+                noise_scale=float(randomize),
+            )
         proprio_student = self._sanitize_tensor(proprio_student, "actor_proprio", clamp_abs=50.0)
         
         # sensor latency: proprio and height grid each go through their own delay buffer
@@ -209,26 +219,33 @@ class Go2TeacherStudentEnv(Go2LidarEnv):
         feet_contact = (feet_force_mag > 1.0).float()                              # (N,4)
         air_time = cs.data.current_air_time[:, fid_s].clamp(max=1.0)
         
-        # feet
-        ph = self._foot_phases() * 2 * math.pi
-        moving = self._should_move_cur.float().unsqueeze(1)
-        clock_obs = torch.cat([torch.sin(ph), torch.cos(ph)], dim=1) * moving 
         # terrain difficulty
         terr = self.scene.terrain
         terrain_level = (terr.terrain_levels.float() / max(terr.max_terrain_level - 1, 1)).unsqueeze(-1)  # (N,1)
 
-        proprio_teacher_dict = build_proprio(
-                    s = self.cfg.obs_scales,
-                    ang_vel=self._robot.data.root_ang_vel_b,
-                    gravity=self._robot.data.projected_gravity_b,
-                    joint_pos_rel=self._robot.data.joint_pos - self._robot.data.default_joint_pos,
-                    joint_vel=self._robot.data.joint_vel,
-                    ik=self.ik,
-                    default_joint_pos=self._robot.data.default_joint_pos,
-                    default_foot_pos=self._default_foot,
-                    noise_scale=0.0,
-                    return_dict=True
-                ) 
+        if self.cfg.foot_action_space:
+            proprio_teacher_dict = build_proprio_foot(
+                        s = self.cfg.obs_scales,
+                        ang_vel=self._robot.data.root_ang_vel_b,
+                        gravity=self._robot.data.projected_gravity_b,
+                        joint_pos_rel=self._robot.data.joint_pos - self._robot.data.default_joint_pos,
+                        joint_vel=self._robot.data.joint_vel,
+                        ik=self.ik,
+                        default_joint_pos=self._robot.data.default_joint_pos,
+                        default_foot_pos=self._default_foot,
+                        noise_scale=0.0,
+                        return_dict=True
+                    ) 
+        else:
+            proprio_teacher_dict = build_proprio_joint(
+                        s = self.cfg.obs_scales,
+                        ang_vel=self._robot.data.root_ang_vel_b,
+                        gravity=self._robot.data.projected_gravity_b,
+                        joint_pos_rel=self._robot.data.joint_pos - self._robot.data.default_joint_pos,
+                        joint_vel=self._robot.data.joint_vel,
+                        noise_scale=0.0,
+                        return_dict=True
+                    ) 
         
        
         proprio_teacher_dict = build_loc_obs(
@@ -253,7 +270,6 @@ class Go2TeacherStudentEnv(Go2LidarEnv):
             "terrain_level":  terrain_level,                                                             # 1
             "base_height":    base_height * s.height,                                                    # 1
             # contacts / feet
-            "clock_obs": clock_obs,
             "feet_contact":   feet_contact,                                                              # 4
             "feet_force":     feet_force_mag * s.contact_force,                                          # 4
             "air_time":       air_time * s.air_time,                                                     # 4
