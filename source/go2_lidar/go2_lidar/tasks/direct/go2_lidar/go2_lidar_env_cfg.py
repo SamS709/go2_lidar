@@ -617,10 +617,20 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     # desired_duty_factor = 0.65
     # desired_phase_offset = [0.0, 0.5, 0.5, 0.0] #FL, FR, RL, RR
 
+
+
+    
+    gait_freq_min = 1.6      # Hz at low speed
+    gait_freq_slope = 1.0    # Hz per m/s of commanded speed
+    gait_freq_max = 3.0
+    gait_duty_max = 0.65     # standing/slow
+    gait_duty_min = 0.55     # at the highest speed
+    cmd_speed_max = 1.0      # your max commanded linear speed, adjust
+    
     # reward scales
     lin_vel_reward_scale = 2.0
     heading_rew_reward_scale = 0.50
-    height_reward_scale = 1.0
+    height_reward_scale = 2.0
     progress_reward_scale = 1.5
     yaw_rate_reward_scale = 0.5
     z_vel_reward_scale = -1.0
@@ -634,7 +644,6 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     feet_long_air_reward_scale = -0.05
     feet_air_stand_reward_scale = -0.05
     feet_grounded_scale = 1.0
-    gait_reward_scale = feet_air_time_reward_scale / 20.0
     # gait_reward_scale = 0.25
     undesired_contact_reward_scale = -1.0 
     flat_orientation_reward_scale = -2.5
@@ -645,14 +654,21 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     
     feet_to_hip_reward_scale = 1.0
     desired_hip_offset = 0.095
-    
+
+    max_air_time = 0.5               # s, a foot airborne longer than this is penalised
+
+    # ---- new reward scales ----
+    gait_phase_reward_scale = 0.5
+    swing_force_reward_scale = -0.5
+    swing_height_reward_scale = -50.0
+    long_air_reward_scale = -5.0
+    tripod_reward_scale = -1.0
+    stance_slip_reward_scale = -0.25     # same value you tuned for feet_slip
     foot_action_rate_reward_scale = -3.0      # on (Δa * scale)^2 in m^2  (old -0.01 divided by ~scale^2 ≈ 0.003)
     foot_action_rate_2_reward_scale = -0.3
-    def_foot_pos_reward_scale = -1.0          # m^2; old -0.05 rad^2 * ~25 (1 rad ≈ 0.2 m at the foot)
-    foot_dev_axis_weights = (1.0, 2.0, 0.5)   # x, y, z
-    foot_clearance_target = 0.05              # m above nominal stance height, in the body frame
-    foot_clearance_reward_scale = -40.0
-    feet_slip_reward_scale = -0.25
+    def_foot_pos_reward_scale = -2.0          # m^2; old -0.05 rad^2 * ~25 (1 rad ≈ 0.2 m at the foot)
+    foot_clearance_target = 0.08         # was 0.05; the clock-gated swing bump needs a visible lift
+    foot_dev_axis_weights = (1.0, 2.0, 1.0)   # z raised from 0.5, the only term fighting a raised leg    foot_clearance_target = 0.05              # m above nominal stance height, in the body frame
     ik_saturation_reward_scale = -1.0
     foot_tracking_reward_scale = -10.0
     

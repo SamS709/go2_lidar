@@ -13,7 +13,7 @@ but adapted for Direct RL environments instead of manager-based.
 from __future__ import annotations
 
 import torch
-
+import math
 from .go2_lidar_env import Go2LidarEnv
 from .go2_lidar_env_cfg import Go2LidarRoughEnvCfg
 from .go2_perception.sim_noise import height_image
@@ -209,6 +209,10 @@ class Go2TeacherStudentEnv(Go2LidarEnv):
         feet_contact = (feet_force_mag > 1.0).float()                              # (N,4)
         air_time = cs.data.current_air_time[:, fid_s].clamp(max=1.0)
         
+        # feet
+        ph = self._foot_phases() * 2 * math.pi
+        moving = self._should_move_cur.float().unsqueeze(1)
+        clock_obs = torch.cat([torch.sin(ph), torch.cos(ph)], dim=1) * moving 
         # terrain difficulty
         terr = self.scene.terrain
         terrain_level = (terr.terrain_levels.float() / max(terr.max_terrain_level - 1, 1)).unsqueeze(-1)  # (N,1)
@@ -249,6 +253,7 @@ class Go2TeacherStudentEnv(Go2LidarEnv):
             "terrain_level":  terrain_level,                                                             # 1
             "base_height":    base_height * s.height,                                                    # 1
             # contacts / feet
+            "clock_obs": clock_obs,
             "feet_contact":   feet_contact,                                                              # 4
             "feet_force":     feet_force_mag * s.contact_force,                                          # 4
             "air_time":       air_time * s.air_time,                                                     # 4
