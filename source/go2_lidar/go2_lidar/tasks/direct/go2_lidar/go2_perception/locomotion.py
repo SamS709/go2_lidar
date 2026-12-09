@@ -10,6 +10,23 @@ from .go2_foot_ik import Go2FootIK
 # Observation noise of the locomotion policy (ang vel, projected gravity, joint pos, joint vel). Sim only.
 PROPRIO_NOISE = (0.1, 0.05, 0.01, 0.1)
 
+def joint_targets(filter_alpha: float | None, prev_action: torch.Tensor, action: torch.Tensor, action_scale: torch.Tensor, action_space: str, ik = None, default_foot = None, default_joint = None) -> torch.Tensor:
+    a = action
+    if filter_alpha is not None:
+        a = filter_alpha * a + (1.0 - filter_alpha) * prev_action
+    if action_space == "foot":
+        return joint_targets_foot(action, action_scale, ik, default_foot)
+    else: 
+        return joint_targets_joint(action, action_scale, default_joint)
+
+
+def joint_targets_foot(action, action_scale, ik, default_foot) -> torch.Tensor:
+    return ik.foot_action_to_joint_targets(action, default_foot, action_scale)
+
+def joint_targets_joint(action, action_scale, default_joint) -> torch.Tensor:
+    return default_joint + action_scale * action
+    
+
 def build_proprio_joint(s, ang_vel, gravity, joint_pos_rel, joint_vel, noise_scale: float = 0.0, return_dict: bool = False) -> torch.Tensor | dict:
     """Policy proprio [N,30]. ``noise_scale`` = 0 on the robot, 1.0 (randomize) in simulation."""
     parts = []
@@ -119,9 +136,9 @@ class LocomotionController:
                  proprio_hist_length: int = 0):
         self.device = device
         self.action_space = action_space
+        self._default_joint_pos = default_joint_pos.to(device=device, dtype=torch.float32)
         if action_space == "foot":
             self.ik : Go2FootIK = Go2FootIK(device=device)
-            self._default_joint_pos = default_joint_pos.to(device=device, dtype=torch.float32)
             self._default_foot = self.ik.default_foot_pos(default_joint_pos)
         self.num_envs = num_envs
         self.action_scale = torch.tensor([action_scale], device=device)
@@ -259,13 +276,10 @@ class LocomotionController:
         return self.actions
 
     def joint_targets(self) -> torch.Tensor:
-        a = self.actions
-        if self.filter_alpha is not None:
-            a = self.filter_alpha * a + (1.0 - self.filter_alpha) * self.prev_actions
         if self.action_space == "foot":
-            joint_targets = self.ik.foot_action_to_joint_targets(a, self._default_foot, self.action_scale)
-        else: 
-            joint_targets = self._default_joint_pos + self.action_scale * a
-            
-        assert type(joint_targets) is torch.Tensor
-        return joint_targets
+            ik = self.ik
+            default_foot = self._default_foot
+        else:
+            ik = None
+            default_foot = None
+        return joint_targets(self.filter_alpha, self.prev_actions, self.actions, self.action_scale, self.action_space, ik, default_foot, self._default_joint_pos)

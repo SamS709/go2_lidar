@@ -21,7 +21,7 @@ from isaaclab.managers import CommandManager, CurriculumManager
 # Shared with the navigation env and the robot (single implementation of the sensor / observation logic)
 from .go2_perception import HeightGrid
 from .go2_perception.height_grid import rays_in_lidar_frame
-from .go2_perception.locomotion import ProprioHistory, build_loc_obs, build_proprio_foot, loc_frame_dim, build_proprio_joint, LocomotionController
+from .go2_perception.locomotion import ProprioHistory, build_loc_obs, build_proprio_foot, loc_frame_dim, build_proprio_joint, joint_targets
 from .go2_perception.sim_noise import (
     CellDropout, LidarBlackout, LidarMisalignment, height_image, sample_lag, set_buffer_lag
 )
@@ -65,9 +65,9 @@ class Go2LidarEnv(DirectRLEnv):
         
         # Actor proprio history [frame(t-H), ..., frame(t)], H = cfg.proprio_hist_length (same class as nav / robot).
         # The critic keeps a single privileged frame.
-        self.action_space = "foot" if self.cfg.foot_action_space else "joint"
+        self._action_space = "foot" if self.cfg.foot_action_space else "joint"
         self.proprio_hist = ProprioHistory(
-            self.num_envs, loc_frame_dim(self._actions.shape[1], self.action_space), int(self.cfg.proprio_hist_length), self.device
+            self.num_envs, loc_frame_dim(self._actions.shape[1], self._action_space), int(self.cfg.proprio_hist_length), self.device
         )
         # IK Go2 foot pos
         if self.cfg.foot_action_space:
@@ -246,15 +246,24 @@ class Go2LidarEnv(DirectRLEnv):
         self._previous_actions = self._actions.clone()
         self._actions = actions.clone()
         a = self._actions
-        if self.cfg.filter_actions:
-            a = self.cfg.filter_alpha * a + (1.0 - self.cfg.filter_alpha) * self._previous_actions
-        self._previous_joint_targets = self._joint_targets.clone()
+        filter_alpha = self.cfg.filter_alpha if self.cfg.filter_actions else None
         if self.cfg.foot_action_space:
-            self._foot_target = self.ik.foot_target(a, self._default_foot, self._action_scale)           # [N,4,3]
-            q, self._ik_violation = self.ik.ik(self._foot_target, return_violation=True)                # [N,4,3], [N]
-            self._joint_targets = self.ik.legs_to_joints(q)    
+            ik = self.ik
+            default_foot = self._default_foot
         else:
-            self._joint_targets = self._action_scale * self._actions + self._robot.data.default_joint_pos
+            ik = None
+            default_foot = None
+        self._previous_joint_targets = self._joint_targets.clone()
+        self.joint_targets = joint_targets(
+            filter_alpha, 
+            self._previous_actions,
+            a,
+            self._action_scale,
+            self._action_space,
+            ik,
+            default_foot,
+            self._robot.data.default_joint_pos
+            )
         # ---- gait clock (once per policy step, before rewards and observations) ---------------------
         cmd = self.command_manager.get_command("base_velocity")                     # [N,3]
         self._should_move_cur = torch.linalg.norm(cmd, dim=1) > 0.01                # x, y AND yaw
