@@ -10,9 +10,9 @@ run in the simulator and on the robot.
 """
 
 from .height_grid import HeightGrid, rays_in_lidar_frame
-from .locomotion import LocomotionController, build_loc_obs, build_proprio
-
+from .locomotion import LocomotionController, build_loc_obs, build_proprio_foot
+from .go2_foot_ik import Go2FootIK
 
 __all__ = [
-    "HeightGrid", "rays_in_lidar_frame", "LocomotionController", "build_loc_obs", "build_proprio"
+    "HeightGrid", "rays_in_lidar_frame", "LocomotionController", "build_loc_obs", "build_proprio_foot", "Go2FootIK"
 ]

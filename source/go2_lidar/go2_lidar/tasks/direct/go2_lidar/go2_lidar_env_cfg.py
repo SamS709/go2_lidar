@@ -21,6 +21,7 @@ from isaaclab.markers import VisualizationMarkersCfg
 from isaaclab.sim import SimulationCfg
 from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils import configclass
+import torch
 
 #
 # Pre-defined configs
@@ -515,8 +516,11 @@ class ObsScalesCfg:
     gravity: float = 1.0
     joint_pos: float = 1.0
     joint_vel: float = 0.05
+    foot_pos: float = 5.0
+    foot_vel: float = 0.1
     joint_acc: float = 0.0025
     torque: float = 0.05            # ≈ 1 / typical peak torque; for a 23.5 Nm limit use ~0.04
+    cmd_scale: list = [2.0, 2.0, 0.5]
     action: float = 1.0
     height: float = 5.0             # heights/clearances are ~0.1–0.4 m → ~0.5–2
     contact_force: float = 0.01     # feet forces ~0–150 N → 0–1.5
@@ -536,7 +540,6 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     # env
     episode_length_s = 20.0
     decimation = 4
-    action_scale = 0.25
     action_space = 12
     observation_space = 60
     state_space = 0
@@ -602,20 +605,36 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     clamp_actions = False
     desired_clip_actions = 3.0
     filter_actions = False
+    filter_alpha = 0.8 
     
     
     
     
-    desired_base_height = 0.25
+    desired_base_height = 0.28
     
     # desired_step_freq = 1.4
     # desired_duty_factor = 0.65
     # desired_phase_offset = [0.0, 0.5, 0.5, 0.0] #FL, FR, RL, RR
 
+    foot_action_space = True
+    if foot_action_space:
+        action_scale = [0.06, 0.03, 0.08]
+    else:
+        action_scale = 0.25
+
+
+    
+    gait_freq_min = 1.6      # Hz at low speed
+    gait_freq_slope = 1.0    # Hz per m/s of commanded speed
+    gait_freq_max = 3.0
+    gait_duty_max = 0.65     # standing/slow
+    gait_duty_min = 0.55     # at the highest speed
+    cmd_speed_max = 1.0      # your max commanded linear speed, adjust
+    
     # reward scales
     lin_vel_reward_scale = 2.0
     heading_rew_reward_scale = 0.50
-    height_reward_scale = 1.0
+    height_reward_scale = 2.0
     progress_reward_scale = 1.5
     yaw_rate_reward_scale = 0.5
     z_vel_reward_scale = -1.0
@@ -623,33 +642,43 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     joint_torque_reward_scale = -2.0e-6
     joint_accel_reward_scale = -2.5e-7
     joint_energy_reward_scale = -1e-4
-    action_rate_reward_scale = -0.01
-    action_rate_2_reward_scale = -0.001
     
     
     feet_air_time_reward_scale = 0.05
     feet_long_air_reward_scale = -0.05
     feet_air_stand_reward_scale = -0.05
     feet_grounded_scale = 1.0
-    gait_reward_scale = feet_air_time_reward_scale / 20.0
     # gait_reward_scale = 0.25
     undesired_contact_reward_scale = -1.0 
     flat_orientation_reward_scale = -2.5
     pitch_orientation_reward_scale = -3.0
     feet_vertical_surface_contacts_reward_scale = -0.25
     velocity_threshold = 0.03
-    def_pos_reward_scale = -0.05
     stand_still_scale = 50.0
     
     feet_to_hip_reward_scale = 1.0
     desired_hip_offset = 0.095
-    
-    # termination_reward_scale = 0.0
-    
-    
-    # feet distance
-    # feet_dist_reward_scale = 0.5
-    # feet_dist_threshold = 0.25
+
+    max_air_time = 0.5               # s, a foot airborne longer than this is penalised
+
+    # ---- new reward scales ----
+    gait_phase_reward_scale = 0.5
+    swing_force_reward_scale = -0.5
+    swing_height_reward_scale = -50.0
+    long_air_reward_scale = -5.0
+    tripod_reward_scale = -1.0
+
+    stance_slip_reward_scale = -0.25     # same value you tuned for feet_slip
+    foot_action_rate_reward_scale = -3.0      # on (Δa * scale)^2 in m^2  (old -0.01 divided by ~scale^2 ≈ 0.003)
+    foot_action_rate_2_reward_scale = -0.3
+    joint_action_rate_reward_scale = -0.01     # on (Δa * scale)^2 in m^2  (old -0.01 divided by ~scale^2 ≈ 0.003)
+    joint_action_rate_2_reward_scale = -0.001
+    def_foot_pos_reward_scale = -2.0          # m^2; old -0.05 rad^2 * ~25 (1 rad ≈ 0.2 m at the foot)
+    def_pos_reward_scale = -0.05 # joint action space
+    foot_clearance_target = 0.08         # was 0.05; the clock-gated swing bump needs a visible lift
+    foot_dev_axis_weights = (1.0, 2.0, 1.0)   # z raised from 0.5, the only term fighting a raised leg    foot_clearance_target = 0.05              # m above nominal stance height, in the body frame
+    ik_saturation_reward_scale = -1.0
+    foot_tracking_reward_scale = -10.0
     
 
 @configclass

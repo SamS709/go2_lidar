@@ -12,8 +12,7 @@ TRAIN TEACHER:
 python scripts/rsl_rl/train.py --task Isaac-Velocity-Rough-Go2-CNN-Distillation-Lidar-v0 --agent rsl_rl_teacher_cfg_entry_point --num_envs 3072 --headless
 
 DISTILL STUDENT:
-python scripts/reinforcement_learning/rsl_rl/train.py --task Isaac-Velocity-Rough-Go2-CNN-Distillation-Lidar-v0 --agent rsl_rl_distillation_cfg_entry_point --resume --load_run <teacher_run_folder> --checkpoint model_<N>.pt --num_envs 3072 --headless
-    
+python scripts/rsl_rl/train.py --task Isaac-Velocity-Rough-Go2-CNN-Distillation-Lidar-v0 --agent rsl_rl_distillation_cfg_entry_point --resume --load_run 2026-11-21_13-19-52 --checkpoint model_1950.pt --num_envs 3072 --headless    
 """
 
 
@@ -51,7 +50,7 @@ class Go2LidarDistillationRunnerCfg(RslRlDistillationRunnerCfg):
     num_steps_per_env = 120
     max_iterations = 100000
     save_interval = 50
-    experiment_name = "go2_lidar_distillation"
+    experiment_name = "go2_lidar_teacher"
 
     obs_groups = {
         "student": ["student_proprio", "student_grid"],   # history proprio + noisy grid
