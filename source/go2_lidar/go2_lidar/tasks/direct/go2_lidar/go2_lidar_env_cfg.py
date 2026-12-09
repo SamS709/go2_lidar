@@ -611,7 +611,7 @@ class Go2LidarFlatEnvCfg(DirectRLEnvCfg):
     
     
     
-    desired_base_height = 0.25
+    desired_base_height = 0.28
     
     # desired_step_freq = 1.4
     # desired_duty_factor = 0.65
