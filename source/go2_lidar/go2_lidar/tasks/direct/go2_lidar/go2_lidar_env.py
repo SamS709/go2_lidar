@@ -254,7 +254,7 @@ class Go2LidarEnv(DirectRLEnv):
             ik = None
             default_foot = None
         self._previous_joint_targets = self._joint_targets.clone()
-        self.joint_targets = joint_targets(
+        self._joint_targets = joint_targets(
             filter_alpha, 
             self._previous_actions,
             a,
